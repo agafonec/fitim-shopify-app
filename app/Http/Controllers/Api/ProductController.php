@@ -9,21 +9,31 @@ use Illuminate\Http\Request;
 
 class ProductController extends Controller
 {
+    /** Optional "namespace.key" metafields to return with products and variants. */
+    private const METAFIELD_RULES = [
+        'product_metafields' => ['sometimes', 'array', 'max:10'],
+        'product_metafields.*' => ['string', 'distinct', 'regex:/^[A-Za-z0-9_-]{2,255}\.[A-Za-z0-9_-]{2,64}$/'],
+        'variant_metafields' => ['sometimes', 'array', 'max:10'],
+        'variant_metafields.*' => ['string', 'distinct', 'regex:/^[A-Za-z0-9_-]{2,255}\.[A-Za-z0-9_-]{2,64}$/'],
+    ];
+
     /**
-     * GET /api/products?limit=20&cursor=...
+     * GET /api/products?limit=20&cursor=...&product_metafields[]=custom.x&variant_metafields[]=custom.y
      *
      * Walk the catalogue chunk by chunk: pass `page_info.end_cursor` back as
-     * `cursor` until `page_info.has_next_page` is false.
+     * `cursor` until `page_info.has_next_page` is false. Requested metafields
+     * come back as a `metafields` list on each product / variant.
      */
     public function index(Request $request): JsonResponse
     {
         \Log::info('requesting products', [
             'request' => $request->all(),
-            'user' => $request->user()
+            'user' => $request->user(),
         ]);
         $validated = $request->validate([
             'limit' => ['sometimes', 'integer', 'min:1', 'max:50'],
             'cursor' => ['sometimes', 'nullable', 'string'],
+            ...self::METAFIELD_RULES,
         ]);
 
         $page = $this->service($request)->paginate(
@@ -39,6 +49,8 @@ class ProductController extends Controller
 
     /**
      * GET /api/products/lookup?sku=... | ?barcode=... | ?product_id=...
+     *
+     * Accepts the same product_metafields[] / variant_metafields[] as index.
      */
     public function lookup(Request $request): JsonResponse
     {
@@ -46,6 +58,7 @@ class ProductController extends Controller
             'sku' => ['required_without_all:barcode,product_id', 'prohibits:barcode,product_id', 'string'],
             'barcode' => ['required_without_all:sku,product_id', 'prohibits:sku,product_id', 'string'],
             'product_id' => ['required_without_all:sku,barcode', 'prohibits:sku,barcode', 'string', 'regex:/^(\d+|gid:\/\/shopify\/Product\/\d+)$/'],
+            ...self::METAFIELD_RULES,
         ]);
 
         $service = $this->service($request);
@@ -112,6 +125,10 @@ class ProductController extends Controller
 
     private function service(Request $request): ProductInventoryService
     {
-        return new ProductInventoryService($request->user());
+        return new ProductInventoryService(
+            $request->user(),
+            array_values($request->input('product_metafields', [])),
+            array_values($request->input('variant_metafields', [])),
+        );
     }
 }
