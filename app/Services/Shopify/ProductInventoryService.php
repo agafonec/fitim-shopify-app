@@ -29,6 +29,9 @@ class ProductInventoryService
     /** Variants per productVariants query; keeps query cost under ~900 points. */
     private const VARIANTS_PER_QUERY = 25;
 
+    /** Fewer variants per query when each also fetches requested metafields. */
+    private const VARIANTS_PER_QUERY_WITH_METAFIELDS = 20;
+
     /** Inventory levels (locations) fetched inline per variant; extra ones are paged separately. */
     private const LEVELS_PER_VARIANT = 10;
 
@@ -62,6 +65,9 @@ class ProductInventoryService
             pageInfo { hasNextPage endCursor }
             nodes { ...MediaFields }
           }
+          metafields(first: $productMetafieldsFirst, keys: $productMetafieldKeys) @include(if: $withProductMetafields) {
+            nodes { namespace key value }
+          }
         }
         GQL.self::MEDIA_FIELDS;
 
@@ -88,6 +94,9 @@ class ProductInventoryService
           selectedOptions { name value }
           mainColor: metafield(namespace: "custom", key: "main_color") { value }
           secondaryColor: metafield(namespace: "custom", key: "secondary_color") { value }
+          metafields(first: $variantMetafieldsFirst, keys: $variantMetafieldKeys) @include(if: $withVariantMetafields) {
+            nodes { namespace key value }
+          }
           product { id }
           inventoryItem {
             id
@@ -127,9 +136,18 @@ class ProductInventoryService
         }
         GQL;
 
-    public function __construct(private readonly ShopModel $shop)
-    {
-    }
+    /** Variables declared by every query that uses the ProductFields fragment. */
+    private const PRODUCT_METAFIELD_VARIABLES = '$productMetafieldKeys: [String!], $productMetafieldsFirst: Int!, $withProductMetafields: Boolean!';
+
+    /**
+     * @param  string[]  $productMetafields  "namespace.key" metafields returned with each product
+     * @param  string[]  $variantMetafields  "namespace.key" metafields returned with each variant
+     */
+    public function __construct(
+        private readonly ShopModel $shop,
+        private readonly array $productMetafields = [],
+        private readonly array $variantMetafields = [],
+    ) {}
 
     /**
      * One page of products with variants and inventory.
@@ -138,21 +156,22 @@ class ProductInventoryService
      */
     public function paginate(int $perPage = 20, ?string $cursor = null): array
     {
-        $data = $this->query(<<<'GQL'
-            query ($first: Int!, $after: String, $mediaFirst: Int!) {
+        $data = $this->query(sprintf(<<<'GQL'
+            query ($first: Int!, $after: String, $mediaFirst: Int!, %s) {
               products(first: $first, after: $after, sortKey: ID) {
                 pageInfo { hasNextPage endCursor }
                 nodes { ...ProductFields }
               }
             }
-            GQL.self::PRODUCT_FIELDS, [
+            GQL, self::PRODUCT_METAFIELD_VARIABLES).self::PRODUCT_FIELDS, [
             'first' => $perPage,
             'after' => $cursor,
-            // Roughly 8 points per product plus 2 per image, times the page size.
+            // Roughly 8 points per product (plus its metafields) and 2 per image, times the page size.
             'mediaFirst' => max(1, min(
                 self::MAX_IMAGES_PER_PRODUCT,
-                intdiv(intdiv(self::PRODUCTS_QUERY_BUDGET, $perPage) - 8, 2),
+                intdiv(intdiv(self::PRODUCTS_QUERY_BUDGET, $perPage) - 8 - $this->productMetafieldsCost(), 2),
             )),
+            ...$this->productMetafieldVariables(),
         ]);
 
         $products = $data['products']['nodes'];
@@ -255,13 +274,14 @@ class ProductInventoryService
 
     public function findByProductId(string|int $productId): ?array
     {
-        $data = $this->query(<<<'GQL'
-            query ($id: ID!, $mediaFirst: Int!) {
+        $data = $this->query(sprintf(<<<'GQL'
+            query ($id: ID!, $mediaFirst: Int!, %s) {
               product(id: $id) { ...ProductFields }
             }
-            GQL.self::PRODUCT_FIELDS, [
+            GQL, self::PRODUCT_METAFIELD_VARIABLES).self::PRODUCT_FIELDS, [
             'id' => $this->toGid('Product', $productId),
             'mediaFirst' => 100,
+            ...$this->productMetafieldVariables(),
         ]);
 
         if (! $data['product']) {
@@ -336,6 +356,7 @@ class ProductInventoryService
             ],
             'options' => array_map($this->formatOption(...), $product['options']),
             'images' => $this->formatImages($product),
+            ...($this->productMetafields ? ['metafields' => $this->formatMetafields($product['metafields'])] : []),
             'variants' => $variantsByProduct[$product['id']] ?? [],
         ], $products);
     }
@@ -418,20 +439,32 @@ class ProductInventoryService
         $grouped = [];
         $cursor = null;
 
+        // The lean inventory fragment doesn't use the metafield variables, and
+        // GraphQL rejects declared variables that go unused.
+        $withMetafields = ! $inventoryOnly && $this->variantMetafields !== [];
+        $fields = $inventoryOnly ? self::INVENTORY_VARIANT_FIELDS : self::VARIANT_FIELDS;
+        $metafieldDeclarations = $inventoryOnly ? '' : ', $variantMetafieldKeys: [String!], $variantMetafieldsFirst: Int!, $withVariantMetafields: Boolean!';
+        $metafieldVariables = $inventoryOnly ? [] : [
+            'variantMetafieldKeys' => $this->variantMetafields ?: null,
+            'variantMetafieldsFirst' => max(1, count($this->variantMetafields)),
+            'withVariantMetafields' => $withMetafields,
+        ];
+
         do {
-            $data = $this->query(<<<'GQL'
-                query ($first: Int!, $after: String, $query: String!, $levelsFirst: Int!, $quantityNames: [String!]!) {
+            $data = $this->query(sprintf(<<<'GQL'
+                query ($first: Int!, $after: String, $query: String!, $levelsFirst: Int!, $quantityNames: [String!]!%s) {
                   productVariants(first: $first, after: $after, query: $query) {
                     pageInfo { hasNextPage endCursor }
                     nodes { ...VariantFields }
                   }
                 }
-                GQL.($inventoryOnly ? self::INVENTORY_VARIANT_FIELDS : self::VARIANT_FIELDS), [
-                'first' => self::VARIANTS_PER_QUERY,
+                GQL, $metafieldDeclarations).$fields, [
+                'first' => $withMetafields ? self::VARIANTS_PER_QUERY_WITH_METAFIELDS : self::VARIANTS_PER_QUERY,
                 'after' => $cursor,
                 'query' => $search,
                 'levelsFirst' => self::LEVELS_PER_VARIANT,
                 'quantityNames' => self::QUANTITY_NAMES,
+                ...$metafieldVariables,
             ]);
 
             foreach ($data['productVariants']['nodes'] as $variant) {
@@ -467,11 +500,43 @@ class ProductInventoryService
             'options' => $variant['selectedOptions'],
             'main_color' => $variant['mainColor']['value'] ?? null,
             'secondary_color' => $variant['secondaryColor']['value'] ?? null,
+            ...($this->variantMetafields ? ['metafields' => $this->formatMetafields($variant['metafields'])] : []),
             'inventory_item_id' => $this->toLegacyId($item['id']),
             'inventory_tracked' => $item['tracked'],
             'total_available' => $variant['inventoryQuantity'],
             'inventory' => $this->formatLevels($item),
         ];
+    }
+
+    /**
+     * @return array{productMetafieldKeys: ?string[], productMetafieldsFirst: int, withProductMetafields: bool}
+     */
+    private function productMetafieldVariables(): array
+    {
+        return [
+            'productMetafieldKeys' => $this->productMetafields ?: null,
+            'productMetafieldsFirst' => max(1, count($this->productMetafields)),
+            'withProductMetafields' => $this->productMetafields !== [],
+        ];
+    }
+
+    /** Approximate query cost of one product's requested metafields. */
+    private function productMetafieldsCost(): int
+    {
+        return $this->productMetafields ? 2 + count($this->productMetafields) : 0;
+    }
+
+    /**
+     * @param  array{nodes: array<int, array{namespace: string, key: string, value: ?string}>}  $metafields
+     * @return array<int, array{namespace: string, key: string, value: ?string}>
+     */
+    private function formatMetafields(array $metafields): array
+    {
+        return array_map(fn (array $field) => [
+            'namespace' => $field['namespace'],
+            'key' => $field['key'],
+            'value' => $field['value'],
+        ], $metafields['nodes']);
     }
 
     private function formatInventoryVariant(array $variant): array
