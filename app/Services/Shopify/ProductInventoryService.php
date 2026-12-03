@@ -532,9 +532,13 @@ class ProductInventoryService
      */
     private function formatMetafields(array $metafields): array
     {
+        // Queried with `keys:`, Shopify returns the key as "namespace.key";
+        // return just the key, as everywhere else in Shopify's API.
         return array_map(fn (array $field) => [
             'namespace' => $field['namespace'],
-            'key' => $field['key'],
+            'key' => str_starts_with($field['key'], $field['namespace'].'.')
+                ? substr($field['key'], strlen($field['namespace']) + 1)
+                : $field['key'],
             'value' => $field['value'],
         ], $metafields['nodes']);
     }
